@@ -19,6 +19,7 @@ struct SlaveInfo {
   long version;
   unsigned long lastSeen;
   String status;
+  bool needsSync; // NEW: Flag to trigger sync in loop
 };
 std::vector<SlaveInfo> remoteSlaves;
 
@@ -28,6 +29,16 @@ String formatMacAddress(const uint8_t *macAddr) {
   snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x", macAddr[0],
            macAddr[1], macAddr[2], macAddr[3], macAddr[4], macAddr[5]);
   return String(macStr);
+}
+
+// Convert String MAC back to uint8_t array
+void parseMacAddress(const char *str, uint8_t *mac) {
+  int values[6];
+  if (6 == sscanf(str, "%x:%x:%x:%x:%x:%x", &values[0], &values[1], &values[2],
+                  &values[3], &values[4], &values[5])) {
+    for (int i = 0; i < 6; ++i)
+      mac[i] = (uint8_t)values[i];
+  }
 }
 
 // =================================================================================
@@ -266,7 +277,12 @@ void enviarResetParaSlaves() {
   pct.tipo = PKG_RESET; // TIPO 2 = RESET TOTAL
   // Zeramos os dados só por segurança
   memset(&pct.dados, 0, sizeof(Receita));
-  esp_now_send(broadcastAddr, (uint8_t *)&pct, sizeof(pct));
+
+  // SEND REDUNDANTLY (User Requirement: "Always Reset")
+  for (int i = 0; i < 3; i++) {
+    esp_now_send(broadcastAddr, (uint8_t *)&pct, sizeof(pct));
+    delay(50);
+  }
 }
 
 // --- SYNC FUNCTION ---
@@ -274,43 +290,65 @@ void iniciarSincronizacao(const uint8_t *macAddr, long slaveVersion) {
   long globalVersion = getGlobalVersion();
 
   // Safety check
-  if (slaveVersion >= globalVersion)
-    return; // Slave is up to date or ahead (weird)
+  // Safety check (Strict Mirroring)
+  // Logic: Only skip if EXACT MATCH.
+  // If Slave > Global (Ghost Future), we must downgrade it.
+  // If Slave < Global (Outdated), we must upgrade it.
+  if (slaveVersion == globalVersion)
+    return; // Already synchronized
 
-  Serial.printf(">>> SYNC: Slave V%ld < Global V%ld. Starting Sync...\n",
-                slaveVersion, globalVersion);
+  Serial.printf(
+      ">>> SYNC: Slave V%ld < Global V%ld. Starting Sync (Smart 2.0)...\n",
+      slaveVersion, globalVersion);
 
-  // 1. Send START
+  // 1. Send START (Prepare Slave Buffer)
   PacoteRede pctStart;
   pctStart.tipo = PKG_SYNC_START;
-  pctStart.version = globalVersion;
-  esp_now_send(macAddr, (uint8_t *)&pctStart, sizeof(pctStart));
-  delay(100); // Give slave time to prepare
+  pctStart.version = globalVersion; // Send expected version
 
-  // 2. Send Data
+  esp_err_t result =
+      esp_now_send(macAddr, (uint8_t *)&pctStart, sizeof(pctStart));
+  if (result != ESP_OK) {
+    Serial.printf(">>> SYNC ERROR: Failed to send START. err: %d\n", result);
+    return;
+  }
+
+  // Allow Slave to allocate buffer
+  delay(300);
+
+  // 2. Send Data Loop
   int total = getTotalReceitas();
   for (int i = 1; i <= total; i++) {
     Receita r = carregarReceitaMemoria(i);
-    if (r.ativa) { // Only active ones? Or all? Let's sync all active.
-      // Usually we sync everything to be sure. But active is efficient.
-      // If slave clears everything on SYNC_START, we must send active.
-      // Inactive ones are deleted by default on slave (clear list).
+    if (r.ativa) {
       PacoteRede pctData;
       pctData.tipo = PKG_DATA;
       pctData.dados = r;
-      pctData.version = globalVersion; // Optional for data
-      esp_now_send(macAddr, (uint8_t *)&pctData, sizeof(pctData));
-      delay(50); // Small delay to prevent packet loss
+      pctData.version = globalVersion;
+
+      // RELIABLE SEND WITH RETRY
+      esp_err_t res =
+          esp_now_send(macAddr, (uint8_t *)&pctData, sizeof(pctData));
+
+      // Retry logic for robustness
+      if (res != ESP_OK) {
+        Serial.printf(">>> SYNC: Packet %d failed. Retrying...\n", r.id);
+        delay(50);
+        esp_now_send(macAddr, (uint8_t *)&pctData, sizeof(pctData));
+      }
+
+      // Increased delay to 150ms (User reported loss of odd packets)
+      delay(150);
     }
   }
 
-  // 3. Send END
+  // 3. Send END (Commit Transaction)
   PacoteRede pctEnd;
   pctEnd.tipo = PKG_SYNC_END;
   pctEnd.version = globalVersion;
   esp_now_send(macAddr, (uint8_t *)&pctEnd, sizeof(pctEnd));
 
-  Serial.println(">>> SYNC: Completed.");
+  Serial.println(">>> SYNC: Completed (Smart Transaction).");
 }
 
 void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
@@ -350,9 +388,25 @@ void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
       remoteSlaves.push_back(newSlave);
     }
 
-    // Check version
-    if (pacote.version < globalVersion) {
-      iniciarSincronizacao(broadcastAddr, pacote.version);
+    // ENSURE PEER EXISTS FOR UNICAST
+    if (!esp_now_is_peer_exist(mac)) {
+      esp_now_peer_info_t peerInfo;
+      memset(&peerInfo, 0, sizeof(peerInfo));
+      memcpy(peerInfo.peer_addr, mac, 6);
+      peerInfo.channel = 0; // Use current channel
+      peerInfo.encrypt = false;
+      esp_now_add_peer(&peerInfo);
+    }
+
+    // Check version (Strict Check)
+    if (pacote.version != globalVersion) {
+      // NON-BLOCKING: Just flag it. Main loop handles send.
+      for (auto &slave : remoteSlaves) {
+        if (slave.mac == macStr) {
+          slave.needsSync = true;
+          break;
+        }
+      }
     }
   }
 }
@@ -685,4 +739,23 @@ void loopNetwork() {
   dnsServer.processNextRequest();
   server.handleClient();
   ArduinoOTA.handle();
+
+  // Handle Sync Requests safely in Main Loop
+  long globalVersion = getGlobalVersion();
+  for (auto &slave : remoteSlaves) {
+    if (slave.needsSync) {
+      uint8_t targetMac[6];
+      parseMacAddress(slave.mac.c_str(), targetMac);
+
+      Serial.printf(">>> LOOP SYNC: Triggering for %s\n", slave.mac.c_str());
+      iniciarSincronizacao(targetMac, slave.version);
+
+      slave.needsSync = false;           // Reset flag
+      slave.status = "Sincronizando..."; // Visual Feedback
+
+      // Safety: Break to process one sync per loop iteration to avoid freezing
+      // if many slaves
+      break;
+    }
+  }
 }
