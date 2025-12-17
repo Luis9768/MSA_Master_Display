@@ -1,17 +1,34 @@
 #include "NetworkManager.h"
 #include "Config.h"
+#include "DisplayManager.h"
 #include "StorageManager.h"
-#include "DisplayManager.h" 
-#include <WiFi.h>
-#include <esp_now.h>
-#include <WebServer.h>
+#include <ArduinoOTA.h>
 #include <DNSServer.h>
 #include <Preferences.h>
-#include <ArduinoOTA.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <esp_now.h>
 
 WebServer server(80);
 DNSServer dnsServer;
 uint8_t broadcastAddr[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+struct SlaveInfo {
+  String mac;
+  String name; // NEW
+  long version;
+  unsigned long lastSeen;
+  String status;
+};
+std::vector<SlaveInfo> remoteSlaves;
+
+// Helper to format MAC
+String formatMacAddress(const uint8_t *macAddr) {
+  char macStr[18];
+  snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x", macAddr[0],
+           macAddr[1], macAddr[2], macAddr[3], macAddr[4], macAddr[5]);
+  return String(macStr);
+}
 
 // =================================================================================
 // HTML PREMIUM - RESPONSIVO E COLORIDO
@@ -187,7 +204,49 @@ const char index_html[] PROGMEM = R"rawliteral(
       <a href="/lista" style="color: #003366; text-decoration: none; font-weight: bold; font-size: 14px;">GERENCIAR PRODUTOS</a><br><br>
       MSA Technology V2.1
     </div>
+    
+    <!-- PAINEL DE STATUS -->
+    <div class="container" style="margin-top: 20px; border-top: 6px solid #28a745;">
+        <div class="header" style="margin-bottom: 10px;">
+            <div class="logo" style="font-size: 24px;">REDE <span>MSA</span></div>
+        </div>
+        <div id="status-content" style="text-align: center; color: #666; font-size: 14px;">
+            Carregando slaves...
+        </div>
+    </div>
+
   </div>
+
+  <script>
+    function updateStatus() {
+        fetch('/status')
+            .then(response => response.json())
+            .then(data => {
+                let html = '<p><strong>Versão Global: ' + data.globalVersion + '</strong></p>';
+                html += '<table style="width:100%; border-collapse: collapse; margin-top: 10px;">';
+                html += '<tr style="background:#eee; font-weight:bold; font-size:12px;"><td>NOME</td><td>MAC</td><td>VER</td><td>STATUS</td></tr>';
+                
+                if (data.slaves.length === 0) {
+                    html += '<tr><td colspan="4" style="padding:10px;">Nenhum slave conectado.</td></tr>';
+                } else {
+                    data.slaves.forEach(slave => {
+                        let color = slave.status === 'Sincronizado' ? 'green' : (slave.status === 'Offline' ? 'gray' : 'orange');
+                        html += '<tr style="border-bottom: 1px solid #eee;">';
+                        html += '<td style="padding:8px; font-size:12px; font-weight:bold; color:#003366;">' + slave.name + '</td>';
+                        html += '<td style="padding:8px; font-size:10px; color:#999;">' + slave.mac + '</td>';
+                        html += '<td style="padding:8px; font-size:12px;">v' + slave.version + '</td>';
+                        html += '<td style="padding:8px; font-size:12px; color:' + color + '; font-weight:bold;">' + slave.status + '</td>';
+                        html += '</tr>';
+                    });
+                }
+                html += '</table>';
+                document.getElementById('status-content').innerHTML = html;
+            })
+            .catch(error => console.error('Erro:', error));
+    }
+    setInterval(updateStatus, 8000);
+    updateStatus();
+  </script>
 
 </body>
 </html>
@@ -196,45 +255,134 @@ const char index_html[] PROGMEM = R"rawliteral(
 // --- FUNÇÕES DE REDE (Inalteradas) ---
 
 void enviarReceitaParaSlaves(Receita r) {
-    PacoteRede pct;
-    pct.tipo = 1; 
-    pct.dados = r;
-    esp_now_send(broadcastAddr, (uint8_t *) &pct, sizeof(pct));
+  PacoteRede pct;
+  pct.tipo = 1;
+  pct.dados = r;
+  esp_now_send(broadcastAddr, (uint8_t *)&pct, sizeof(pct));
 }
 
 void enviarResetParaSlaves() {
-    PacoteRede pct;
-    pct.tipo = 2; // TIPO 2 = RESET TOTAL
-    // Zeramos os dados só por segurança
-    memset(&pct.dados, 0, sizeof(Receita));
-    esp_now_send(broadcastAddr, (uint8_t *) &pct, sizeof(pct));
+  PacoteRede pct;
+  pct.tipo = PKG_RESET; // TIPO 2 = RESET TOTAL
+  // Zeramos os dados só por segurança
+  memset(&pct.dados, 0, sizeof(Receita));
+  esp_now_send(broadcastAddr, (uint8_t *)&pct, sizeof(pct));
+}
+
+// --- SYNC FUNCTION ---
+void iniciarSincronizacao(const uint8_t *macAddr, long slaveVersion) {
+  long globalVersion = getGlobalVersion();
+
+  // Safety check
+  if (slaveVersion >= globalVersion)
+    return; // Slave is up to date or ahead (weird)
+
+  Serial.printf(">>> SYNC: Slave V%ld < Global V%ld. Starting Sync...\n",
+                slaveVersion, globalVersion);
+
+  // 1. Send START
+  PacoteRede pctStart;
+  pctStart.tipo = PKG_SYNC_START;
+  pctStart.version = globalVersion;
+  esp_now_send(macAddr, (uint8_t *)&pctStart, sizeof(pctStart));
+  delay(100); // Give slave time to prepare
+
+  // 2. Send Data
+  int total = getTotalReceitas();
+  for (int i = 1; i <= total; i++) {
+    Receita r = carregarReceitaMemoria(i);
+    if (r.ativa) { // Only active ones? Or all? Let's sync all active.
+      // Usually we sync everything to be sure. But active is efficient.
+      // If slave clears everything on SYNC_START, we must send active.
+      // Inactive ones are deleted by default on slave (clear list).
+      PacoteRede pctData;
+      pctData.tipo = PKG_DATA;
+      pctData.dados = r;
+      pctData.version = globalVersion; // Optional for data
+      esp_now_send(macAddr, (uint8_t *)&pctData, sizeof(pctData));
+      delay(50); // Small delay to prevent packet loss
+    }
+  }
+
+  // 3. Send END
+  PacoteRede pctEnd;
+  pctEnd.tipo = PKG_SYNC_END;
+  pctEnd.version = globalVersion;
+  esp_now_send(macAddr, (uint8_t *)&pctEnd, sizeof(pctEnd));
+
+  Serial.println(">>> SYNC: Completed.");
+}
+
+void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+  PacoteRede pacote;
+  memcpy(&pacote, incomingData, sizeof(pacote));
+
+  if (pacote.tipo == PKG_HEARTBEAT) { // Type 3 = Heartbeat
+    long globalVersion = getGlobalVersion();
+    String macStr = formatMacAddress(mac);
+
+    // Update local list
+    bool found = false;
+    // Extract Name from description
+    String slaveName = String(pacote.dados.descricao);
+    if (slaveName.length() == 0)
+      slaveName = "Unknown";
+
+    for (auto &slave : remoteSlaves) {
+      if (slave.mac == macStr) {
+        slave.lastSeen = millis();
+        slave.version = pacote.version;
+        slave.name = slaveName; // Update Name
+        slave.status =
+            (slave.version == globalVersion) ? "Sincronizado" : "Desatualizado";
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      SlaveInfo newSlave;
+      newSlave.mac = macStr;
+      newSlave.name = slaveName;
+      newSlave.version = pacote.version;
+      newSlave.lastSeen = millis();
+      newSlave.status =
+          (pacote.version == globalVersion) ? "Sincronizado" : "Desatualizado";
+      remoteSlaves.push_back(newSlave);
+    }
+
+    // Check version
+    if (pacote.version < globalVersion) {
+      iniciarSincronizacao(broadcastAddr, pacote.version);
+    }
+  }
 }
 
 void handleRoot() { server.send(200, "text/html", index_html); }
 
 void handleSave() {
-    Receita r;
-    
-    // AUTO ID
-    int proximoId = getTotalReceitas() + 1;
-    if (proximoId > MAX_RECEITAS) {
-        server.send(200, "text/html", "<h1>Erro: Memoria Cheia!</h1><a href='/'>Voltar</a>");
-        return;
-    }
-    r.id = proximoId;
+  Receita r;
 
-    r.quantidade = server.arg("qtd").toInt();
-    strncpy(r.codigo, server.arg("cod").c_str(), 15);
-    strncpy(r.descricao, server.arg("desc").c_str(), 31);
-    strncpy(r.barcode, server.arg("bar").c_str(), 15);
-    r.ativa = true;
+  // AUTO ID
+  int proximoId = getTotalReceitas() + 1;
+  if (proximoId > MAX_RECEITAS) {
+    server.send(200, "text/html",
+                "<h1>Erro: Memoria Cheia!</h1><a href='/'>Voltar</a>");
+    return;
+  }
+  r.id = proximoId;
 
-    salvarReceitaMemoria(r);
-    enviarReceitaParaSlaves(r);
-    atualizarListaProdutos(); 
+  r.quantidade = server.arg("qtd").toInt();
+  strncpy(r.codigo, server.arg("cod").c_str(), 15);
+  strncpy(r.descricao, server.arg("desc").c_str(), 31);
+  strncpy(r.barcode, server.arg("bar").c_str(), 15);
+  r.ativa = true;
 
-    // Página de Sucesso Bonita
-    String sucessoHtml = R"rawliteral(
+  salvarReceitaMemoria(r);
+  enviarReceitaParaSlaves(r);
+  atualizarListaProdutos();
+
+  // Página de Sucesso Bonita
+  String sucessoHtml = R"rawliteral(
       <!DOCTYPE html><html><head>
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -254,13 +402,11 @@ void handleSave() {
       </div></body></html>
     )rawliteral";
 
-    server.send(200, "text/html", sucessoHtml);
+  server.send(200, "text/html", sucessoHtml);
 }
 
-
-
 void handleList() {
-    String html = R"rawliteral(
+  String html = R"rawliteral(
     <!DOCTYPE html>
     <html lang="pt-BR">
     <head>
@@ -289,47 +435,52 @@ void handleList() {
         <a href="/confirmar_reset" class="btn-back" style="background: #dc3545;">LIMPAR TUDO (RESET V3)</a>
     )rawliteral";
 
-    int total = getTotalReceitas();
-    bool temItem = false;
+  int total = getTotalReceitas();
+  bool temItem = false;
 
-    for (int i = 1; i <= total; i++) {
-        Receita r = carregarReceitaMemoria(i);
-        // Serial.printf("Item %d: Ativa=%d\n", r.id, r.ativa); // Debug
-        if (r.ativa) {
-            temItem = true;
-            char itemBuf[512];
-            sprintf(itemBuf, 
-                "<div class='card'>"
-                "<div class='info'><div class='code'>%s</div><div class='desc'>ID: %d | %s</div></div>"
-                "<form action='/deletar' method='POST' style='display:inline; margin:0;'>"
-                "<input type='hidden' name='id' value='%d'>"
-                "<button type='submit' class='btn-del'>EXCLUIR</button>"
-                "</form>"
-                "</div>", 
-                r.codigo, r.id, r.descricao, r.id);
-            html += itemBuf;
-        }
+  for (int i = 1; i <= total; i++) {
+    Receita r = carregarReceitaMemoria(i);
+    // Serial.printf("Item %d: Ativa=%d\n", r.id, r.ativa); // Debug
+    if (r.ativa) {
+      temItem = true;
+      char itemBuf[512];
+      sprintf(itemBuf,
+              "<div class='card'>"
+              "<div class='info'><div class='code'>%s</div><div "
+              "class='desc'>ID: %d | %s</div></div>"
+              "<form action='/deletar' method='POST' style='display:inline; "
+              "margin:0;'>"
+              "<input type='hidden' name='id' value='%d'>"
+              "<button type='submit' class='btn-del'>EXCLUIR</button>"
+              "</form>"
+              "</div>",
+              r.codigo, r.id, r.descricao, r.id);
+      html += itemBuf;
     }
+  }
 
-    if (!temItem) {
-        html += "<div style='text-align:center; color:white;'>Nenhum produto cadastrado.</div>";
-    }
+  if (!temItem) {
+    html += "<div style='text-align:center; color:white;'>Nenhum produto "
+            "cadastrado.</div>";
+  }
 
-    // DEBUG FOOTER
-    char debugBuf[128];
-    sprintf(debugBuf, "<div style='text-align:center; color:#aaa; font-size:10px; margin-top:20px;'>Total RAM: %d | Heap: %d | V: RAM_V2</div>", 
-        getTotalReceitas(), ESP.getFreeHeap());
-    html += debugBuf;
+  // DEBUG FOOTER
+  char debugBuf[128];
+  sprintf(debugBuf,
+          "<div style='text-align:center; color:#aaa; font-size:10px; "
+          "margin-top:20px;'>Total RAM: %d | Heap: %d | V: RAM_V2</div>",
+          getTotalReceitas(), ESP.getFreeHeap());
+  html += debugBuf;
 
-    html += "</div></body></html>";
-    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    server.sendHeader("Pragma", "no-cache");
-    server.sendHeader("Expires", "0");
-    server.send(200, "text/html", html);
+  html += "</div></body></html>";
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Expires", "0");
+  server.send(200, "text/html", html);
 }
 
 void handleDelete() {
-    String html = R"rawliteral(
+  String html = R"rawliteral(
     <!DOCTYPE html>
     <html lang="pt-BR">
     <head>
@@ -351,48 +502,53 @@ void handleDelete() {
         <div class="card">
     )rawliteral";
 
-    if (server.hasArg("id")) {
-        int id = server.arg("id").toInt();
-        
-        // 1. Executa Exclusao
-        desativarReceita(id);
-        
-        // 2. Verifica Status Pós-Exclusão
-        Receita r = carregarReceitaMemoria(id);
-        
-        // Avisa os slaves
-        enviarReceitaParaSlaves(r);
-        
-        // Atualiza a tela do Master
-        atualizarListaProdutos();
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
 
-        html += "<h1>Produto Excluido!</h1>";
-        html += "<p>O produto <strong>ID " + String(id) + "</strong> foi removido com sucesso.</p>";
-        html += "<a href='/lista' class='btn'>VOLTAR PARA LISTA</a>";
-        
-    } else {
-        html += "<h1 style='color:red'>Erro</h1>";
-        html += "<p>Nenhum ID fornecido.</p>";
-        html += "<a href='/lista' class='btn' style='background:#666'>VOLTAR</a>";
-    }
+    // 1. Executa Exclusao
+    desativarReceita(id);
 
-    html += "</div></div></body></html>";
+    // 2. Verifica Status Pós-Exclusão
+    Receita r = carregarReceitaMemoria(id);
 
-    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    server.send(200, "text/html", html);
+    // Avisa os slaves
+    enviarReceitaParaSlaves(r);
+
+    // Atualiza a tela do Master
+    atualizarListaProdutos();
+
+    html += "<h1>Produto Excluido!</h1>";
+    html += "<p>O produto <strong>ID " + String(id) +
+            "</strong> foi removido com sucesso.</p>";
+    html += "<a href='/lista' class='btn'>VOLTAR PARA LISTA</a>";
+
+  } else {
+    html += "<h1 style='color:red'>Erro</h1>";
+    html += "<p>Nenhum ID fornecido.</p>";
+    html += "<a href='/lista' class='btn' style='background:#666'>VOLTAR</a>";
+  }
+
+  html += "</div></div></body></html>";
+
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.send(200, "text/html", html);
 }
 
 void handleReset() {
-    enviarResetParaSlaves(); // AVISA OS SLAVES ANTES DE APAGAR TUDO
-    limparMemoria();
-    Serial.println(">>> WEB REQUEST: MEMORIA LIMPA! REINICIANDO...");
-    server.send(200, "text/html", "<h1>Memoria Limpa! Reiniciando...</h1><p>Aguarde 5 segundos e recarregue a pagina.</p><script>setTimeout(function(){window.location.href='/';}, 5000);</script>");
-    delay(1000);
-    ESP.restart();
+  enviarResetParaSlaves(); // AVISA OS SLAVES ANTES DE APAGAR TUDO
+  limparMemoria();
+  Serial.println(">>> WEB REQUEST: MEMORIA LIMPA! REINICIANDO...");
+  server.send(200, "text/html",
+              "<h1>Memoria Limpa! Reiniciando...</h1><p>Aguarde 5 segundos e "
+              "recarregue a "
+              "pagina.</p><script>setTimeout(function(){window.location.href='/"
+              "';}, 5000);</script>");
+  delay(1000);
+  ESP.restart();
 }
 
 void handleConfirmReset() {
-    String html = R"rawliteral(
+  String html = R"rawliteral(
     <!DOCTYPE html>
     <html lang="pt-BR">
     <head>
@@ -424,71 +580,109 @@ void handleConfirmReset() {
     </body>
     </html>
     )rawliteral";
-    server.send(200, "text/html", html);
+  server.send(200, "text/html", html);
 }
 
 void setupNetwork() {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(WIFI_SSID, WIFI_PASS);
-    dnsServer.start(53, "*", WiFi.softAPIP());
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(WIFI_SSID, WIFI_PASS);
+  dnsServer.start(53, "*", WiFi.softAPIP());
 
-    if (esp_now_init() != ESP_OK) return;
-    
-    esp_now_peer_info_t peerInfo;
-    memset(&peerInfo, 0, sizeof(peerInfo));
-    memcpy(peerInfo.peer_addr, broadcastAddr, 6);
-    peerInfo.channel = 0;  
-    peerInfo.encrypt = false;
-    esp_now_add_peer(&peerInfo);
+  if (esp_now_init() != ESP_OK)
+    return;
 
-    // --- OTA CONFIG ---
-    ArduinoOTA.setHostname(HOSTNAME);
-    
-    // Callbacks de progresso/erro (Opcional, mas util para debug Serial)
-    ArduinoOTA.onStart([]() { Serial.println("OTA Start"); });
-    ArduinoOTA.onEnd([]() { Serial.println("\nOTA End"); });
-    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-        Serial.printf("OTA Progress: %u%%\r", (progress / (total / 100)));
-    });
-    ArduinoOTA.onError([](ota_error_t error) {
-        Serial.printf("Error[%u]: ", error);
-        if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
-        else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
-        else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
-        else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
-        else if (error == OTA_END_ERROR) Serial.println("End Failed");
-    });
+  esp_now_peer_info_t peerInfo;
+  memset(&peerInfo, 0, sizeof(peerInfo));
+  memcpy(peerInfo.peer_addr, broadcastAddr, 6);
+  peerInfo.channel = 0;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
 
-    ArduinoOTA.begin();
-    Serial.println("OTA Master Iniciado (Porta IP)");
+  // Register Recv Callback for Heartbeats
+  esp_now_register_recv_cb(esp_now_recv_cb_t(OnDataRecv));
 
-    server.on("/", handleRoot);
-    server.on("/salvar", handleSave);
-    server.on("/lista", handleList);
-    server.on("/deletar", handleDelete);
-    server.on("/confirmar_reset", handleConfirmReset);
-    server.on("/reset", handleReset);
-    server.on("/debug", []() {
-        String html = "<h1>Debug NVS</h1>";
-        html += "<p>RAM Total: " + String(getTotalReceitas()) + "</p>";
-        
-        Preferences p; 
-        p.begin("msa_v3", true);
-        int nvsTotal = p.getInt("total", -1);
-        int versao = p.getInt("versao_db", -1);
-        p.end();
-        
-        html += "<p>NVS Total: " + String(nvsTotal) + "</p>";
-        html += "<p>NVS Versao: " + String(versao) + "</p>";
-        html += "<a href='/'>Voltar</a>";
-        server.send(200, "text/html", html);
-    });
-    server.onNotFound(handleRoot); 
-    server.begin();
+  // --- OTA CONFIG ---
+  ArduinoOTA.setHostname(HOSTNAME);
+
+  // Callbacks de progresso/erro (Opcional, mas util para debug Serial)
+  ArduinoOTA.onStart([]() { Serial.println("OTA Start"); });
+  ArduinoOTA.onEnd([]() { Serial.println("\nOTA End"); });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    Serial.printf("OTA Progress: %u%%\r", (progress / (total / 100)));
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("Error[%u]: ", error);
+    if (error == OTA_AUTH_ERROR)
+      Serial.println("Auth Failed");
+    else if (error == OTA_BEGIN_ERROR)
+      Serial.println("Begin Failed");
+    else if (error == OTA_CONNECT_ERROR)
+      Serial.println("Connect Failed");
+    else if (error == OTA_RECEIVE_ERROR)
+      Serial.println("Receive Failed");
+    else if (error == OTA_END_ERROR)
+      Serial.println("End Failed");
+  });
+
+  ArduinoOTA.begin();
+  Serial.println("OTA Master Iniciado (Porta IP)");
+
+  server.on("/", handleRoot);
+  server.on("/salvar", handleSave);
+  server.on("/lista", handleList);
+  server.on("/deletar", handleDelete);
+  server.on("/confirmar_reset", handleConfirmReset);
+  server.on("/reset", handleReset);
+  server.on("/debug", []() {
+    String html = "<h1>Debug NVS</h1>";
+    html += "<p>RAM Total: " + String(getTotalReceitas()) + "</p>";
+
+    Preferences p;
+    p.begin("msa_v3", true);
+    int nvsTotal = p.getInt("total", -1);
+    int versao = p.getInt("versao_db", -1);
+    p.end();
+
+    html += "<p>NVS Total: " + String(nvsTotal) + "</p>";
+    html += "<p>NVS Versao: " + String(versao) + "</p>";
+    html += "<a href='/'>Voltar</a>";
+    server.send(200, "text/html", html);
+    html += "<a href='/'>Voltar</a>";
+    server.send(200, "text/html", html);
+  });
+
+  // STATUS ENDPOINT
+  server.on("/status", []() {
+    // Clean offline slaves (timeout 10s)
+    for (auto &slave : remoteSlaves) {
+      if (millis() - slave.lastSeen > 10000) {
+        slave.status = "Offline";
+      }
+    }
+
+    String json = "{";
+    json += "\"globalVersion\": " + String(getGlobalVersion()) + ",";
+    json += "\"slaves\": [";
+    for (size_t i = 0; i < remoteSlaves.size(); i++) {
+      json += "{";
+      json += "\"mac\": \"" + remoteSlaves[i].mac + "\",";
+      json += "\"name\": \"" + remoteSlaves[i].name + "\",";
+      json += "\"version\": " + String(remoteSlaves[i].version) + ",";
+      json += "\"status\": \"" + remoteSlaves[i].status + "\"";
+      json += "}";
+      if (i < remoteSlaves.size() - 1)
+        json += ",";
+    }
+    json += "]}";
+    server.send(200, "application/json", json);
+  });
+
+  server.onNotFound(handleRoot);
+  server.begin();
 }
 
 void loopNetwork() {
-    dnsServer.processNextRequest();
-    server.handleClient();
-    ArduinoOTA.handle();
+  dnsServer.processNextRequest();
+  server.handleClient();
+  ArduinoOTA.handle();
 }

@@ -1,8 +1,8 @@
 #ifndef STORAGE_MANAGER_H
 #define STORAGE_MANAGER_H
 
-#include <Arduino.h>
 #include "Common.h"
+#include <Arduino.h>
 
 // Apenas dizemos que essas funções existem
 void setupStorage();
@@ -11,5 +11,6 @@ Receita carregarReceitaMemoria(int id);
 int getTotalReceitas();
 void limparMemoria();
 void desativarReceita(int id);
+long getGlobalVersion();
 
 #endif

@@ -6,18 +6,22 @@
 
 #define MAX_RECEITAS 200
 
-#define TOUCH_XPT_CS   33
-#define TOUCH_XPT_IRQ  36
+#define TOUCH_XPT_CS 33
+#define TOUCH_XPT_IRQ 36
 #define TOUCH_XPT_MOSI 32
 #define TOUCH_XPT_MISO 39
-#define TOUCH_XPT_CLK  25
+#define TOUCH_XPT_CLK 25
 
 // Printer Config
 #define PRINTER_TX_PIN 27
 #define PRINTER_BAUD 9600
 
+// Network Config
+#define WIFI_SSID "MASTER_PRODUCAO"
+#define WIFI_PASS "12345678"
+#define HOSTNAME "MSA_MASTER"
+
 // OTA Config
-#define OTA_WIFI_PASS "12345678" // ALTERE PARA A SENHA DO MASTER
-#define OTA_HOSTNAME_PREFIX "MSA_SLAVE"
+#define OTA_WIFI_PASS "12345678"
 
 #endif
